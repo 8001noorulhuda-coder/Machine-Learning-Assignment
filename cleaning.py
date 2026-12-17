@@ -1,286 +1,146 @@
-"""Data cleaning and cell-level audit utilities for the diabetes dataset.
+"""Turn the raw patient spreadsheet into a numeric dataframe, and log every cell.
 
-Public API
-----------
-clean_diabetes_data(source) -> (clean_df, cleaning_log)
-
-`source` may be an Excel file path or a pandas DataFrame whose columns are the
-actual column headers. The supplied workbook has a blank first row, so Excel
-files are read with header=1.
-
-The cleaning log counts exactly one classification per input cell and column.
-The original row order is retained; duplicate rows are NOT removed here.
+No imputation or scaling happens here: both must be fitted on training data only.
 """
-
 from __future__ import annotations
 
 import re
-from pathlib import Path
-from typing import Any
+import sys
 
+import numpy as np
 import pandas as pd
 
+# Column order matches the spreadsheet.
+COLUMNS = [
+    "pregnancies", "glucose", "blood_pressure", "skin_thickness",
+    "insulin", "bmi", "pedigree", "age", "outcome",
+]
+# Normalised header text expected for each column, to catch reordered files.
+HEADERS = [
+    "pregnancies", "glucose_level (mg/dl)", "blood pressure", "skin_thickness",
+    "insulin (mu u/ml)", "bmi", "diabetes_pedigree_func", "age", "outcome / target",
+]
 
-# Broad screening limits, not diagnostic reference ranges. These deliberately
-# allow unusual-but-possible observations while flagging clearly implausible
-# values. Units are those indicated by the source spreadsheet.
-FEATURE_RANGES: dict[str, tuple[float, float]] = {
-    "Pregnancies": (0, 30),
-    "Glucose": (1, 1000),                 # mg/dL
-    "BloodPressure": (1, 200),           # mmHg (diastolic in the source dataset)
-    "SkinThickness": (1, 100),           # mm
-    "Insulin": (1, 10000),               # mu U/ml
-    "BMI": (1, 100),                     # kg/m^2
-    "DiabetesPedigree": (0, 10),
-    "Age": (18, 120),                    # adult cohort
+# Inclusive limits of what a living adult could have. These are deliberately wide:
+# they reject impossible values, not unusual ones.
+RANGES = {
+    "pregnancies": (0, 20),
+    "glucose": (30, 600),          # mg/dL
+    "blood_pressure": (20, 150),   # diastolic, mmHg
+    "skin_thickness": (1, 110),    # triceps fold, mm
+    "insulin": (1, 1500),          # mu U/ml
+    "bmi": (10, 100),              # kg/m2
+    "pedigree": (0.01, 5),
+    "age": (18, 120),              # years
+    "outcome": (0, 1),
 }
 
-INTEGER_FEATURES = {"Pregnancies", "Age"}
+# The only unit each column may carry. Any other unit raises an error.
+UNITS = {"glucose": "mg/dl", "blood_pressure": "mmhg", "bmi": "kg/m2"}
 
-# In this dataset, zero is a known missing-measurement code for these features.
-# Zero pregnancies, by contrast, is a valid observation.
-ZERO_SENTINEL_FEATURES = {
-    "Glucose", "BloodPressure", "SkinThickness", "Insulin", "BMI"
+MISSING_WORDS = {"", "?", "-", "n/a", "na", "nan", "none", "null", "missing"}
+SENTINELS = {-99.0, -999.0, -9999.0}
+NUMBER_WORDS = {"zero": 0.0}
+OUTCOME_WORDS = {
+    "yes": 1.0, "true": 1.0, "pos": 1.0, "positive": 1.0,
+    "no": 0.0, "false": 0.0, "neg": 0.0, "negative": 0.0,
 }
 
-MISSING_TOKENS = {
-    "", "?", "missing", "na", "n/a", "nan", "null", "none", "not available"
-}
-
-POSITIVE_LABELS = {"1", "positive", "pos", "yes", "true"}
-NEGATIVE_LABELS = {"0", "negative", "neg", "no", "false"}
-
-LOG_KINDS = (
-    "clean_number",
-    "number_hidden_in_text",
-    "missing_word",
-    "sentinel",
-    "impossible",
-    "valid_category",
-    "unrecognized",
-)
-
-# Normalized source headers -> stable output names.
-HEADER_ALIASES = {
-    "pregnancies": "Pregnancies",
-    "glucoselevelmgdl": "Glucose",
-    "bloodpressure": "BloodPressure",
-    "skinthickness": "SkinThickness",
-    "insulinmuuml": "Insulin",
-    "bmi": "BMI",
-    "diabetespedigreefunc": "DiabetesPedigree",
-    "age": "Age",
-    "outcometarget": "Outcome",
-}
-
-UNIT_PATTERN = re.compile(r"\s*(?:mg\s*/\s*dL|mmHg|kg\s*/\s*m\s*2)\s*$", re.I)
-NUMBER_PATTERN = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+KINDS = ["clean_number", "number_in_text", "missing_word", "sentinel", "impossible"]
 
 
-def _normalise_header(value: Any) -> str:
-    """Remove spaces/punctuation and lowercase a column name for matching."""
-    return re.sub(r"[^a-z0-9]", "", str(value).strip().lower())
+def classify_cell(value: object, column: str) -> tuple[float, str]:
+    """Return (cleaned value, kind) for one raw cell.
 
-
-def _prepare_dataframe(source: str | Path | pd.DataFrame) -> pd.DataFrame:
-    """Load the workbook or copy a supplied DataFrame, then standardize headers."""
-    if isinstance(source, pd.DataFrame):
-        raw = source.copy(deep=True)
-    else:
-        # The attached workbook has a completely blank first row.
-        raw = pd.read_excel(source, header=1, dtype=object)
-
-    renamed: dict[Any, str] = {}
-    for column in raw.columns:
-        key = _normalise_header(column)
-        if key not in HEADER_ALIASES:
-            raise ValueError(
-                f"Unrecognized column header {column!r}. Expected the diabetes "
-                "dataset's eight clinical features and outcome column."
-            )
-        renamed[column] = HEADER_ALIASES[key]
-
-    raw = raw.rename(columns=renamed)
-    expected = list(HEADER_ALIASES.values())
-    missing_columns = [name for name in expected if name not in raw.columns]
-    if missing_columns:
-        raise ValueError(f"Missing required columns: {missing_columns}")
-    if raw.columns.duplicated().any():
-        duplicates = raw.columns[raw.columns.duplicated()].tolist()
-        raise ValueError(f"Duplicate columns after header normalization: {duplicates}")
-
-    # Keep a predictable feature/target order.
-    return raw[expected].reset_index(drop=True)
-
-
-def _is_missing(value: Any) -> bool:
-    """Recognize actual blank cells and common textual missing markers."""
-    if value is None or pd.isna(value):
-        return True
-    return str(value).strip().strip("\"'").strip().casefold() in MISSING_TOKENS
-
-
-def _extract_number(value: Any) -> tuple[float | None, bool]:
-    """Return (number, was_embedded_in_text); None means not numeric."""
-    if isinstance(value, bool):
-        return None, False
-    if isinstance(value, (int, float)):
-        try:
-            number = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return None, False
-        return (number, False) if pd.notna(number) else (None, False)
-
-    text = str(value).strip()
-    if not text:
-        return None, False
-
-    hidden = False
-    # Quoted numbers, decimal-comma numbers, and numbers with units are all
-    # recoverable numbers embedded in text.
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
-        text = text[1:-1].strip()
-        hidden = True
-
-    unit_stripped = UNIT_PATTERN.sub("", text).strip()
-    if unit_stripped != text:
-        text = unit_stripped
-        hidden = True
-
-    if "," in text and "." not in text and text.count(",") == 1:
-        text = text.replace(",", ".")
-        hidden = True
-
-    if not NUMBER_PATTERN.fullmatch(text):
-        return None, False
-
-    try:
-        return float(text), hidden
-    except ValueError:
-        return None, False
-
-
-def _classify_numeric_cell(value: Any, feature: str) -> tuple[float | None, str]:
-    """Classify and clean one clinical-feature cell."""
-    if _is_missing(value):
-        return None, "missing_word"
-
-    # The literal word 'zero' is used as a missing marker for insulin in this file.
-    if isinstance(value, str) and value.strip().strip("\"'").casefold() == "zero":
-        return None, "sentinel"
-
-    number, hidden = _extract_number(value)
-    if number is None:
-        return None, "unrecognized"
-
-    # Explicit sentinel used in the source file.
-    if number == -999:
-        return None, "sentinel"
-
-    # In this clinical dataset, zero measurements for these five features are
-    # treated as unrecorded measurements, not physiological zeroes.
-    if number == 0 and feature in ZERO_SENTINEL_FEATURES:
-        return None, "sentinel"
-
-    low, high = FEATURE_RANGES[feature]
-    if not (low <= number <= high):
-        return None, "impossible"
-
-    # Counts and age are integer-valued features; fractional values are invalid.
-    if feature in INTEGER_FEATURES and not number.is_integer():
-        return None, "impossible"
-
-    return number, "number_hidden_in_text" if hidden else "clean_number"
-
-
-def _classify_outcome(value: Any) -> tuple[int | None, str]:
-    """Normalize the source's numeric and textual binary outcome labels."""
-    if _is_missing(value):
-        return None, "missing_word"
-
-    number, hidden = _extract_number(value)
-    if number is not None:
-        if number in (0, 1):
-            return int(number), "number_hidden_in_text" if hidden else "clean_number"
-        return None, "impossible"
-
-    label = str(value).strip().strip("\"'").casefold()
-    if label in POSITIVE_LABELS:
-        return 1, "valid_category"
-    if label in NEGATIVE_LABELS:
-        return 0, "valid_category"
-    return None, "unrecognized"
-
-
-def clean_diabetes_data(
-    source: str | Path | pd.DataFrame,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Clean the diabetes spreadsheet and return ``(clean_df, cleaning_log)``.
-
-    Parameters
-    ----------
-    source:
-        Excel path, or DataFrame with the original column headers.
-
-    Returns
-    -------
-    clean_df:
-        Standardized dataframe. Clinical features are numeric; impossible,
-        sentinel, and missing values are represented by ``pd.NA``/NaN. Outcome
-        is nullable integer 0/1. Duplicate rows are retained for a later,
-        separately logged duplicate-handling step.
-    cleaning_log:
-        One row per column, with counts for every classification kind. The
-        counts across the seven kinds sum to ``total`` for each column.
+    Each cell gets exactly one kind. A number recovered from text that then
+    fails the range check (for example "zero" insulin) counts as impossible.
     """
-    raw = _prepare_dataframe(source)
-    clean = pd.DataFrame(index=raw.index)
-    log_rows: list[dict[str, Any]] = []
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return np.nan, "missing_word"
 
-    for feature in FEATURE_RANGES:
-        cleaned_values: list[float | None] = []
-        counts = {kind: 0 for kind in LOG_KINDS}
-        for value in raw[feature].tolist():
-            cleaned_value, kind = _classify_numeric_cell(value, feature)
-            cleaned_values.append(cleaned_value)
-            counts[kind] += 1
-
-        series = pd.Series(cleaned_values, index=raw.index, dtype="float64")
-        if feature in INTEGER_FEATURES:
-            clean[feature] = series.astype("Int64")
+    if isinstance(value, (int, float, np.number)) and not isinstance(value, bool):
+        number, kind = float(value), "clean_number"
+    else:
+        text = str(value).strip().strip("\"'").strip().lower()
+        if text in MISSING_WORDS:
+            return np.nan, "missing_word"
+        kind = "number_in_text"
+        if column == "outcome" and text in OUTCOME_WORDS:
+            number = OUTCOME_WORDS[text]
+        elif text in NUMBER_WORDS:
+            number = NUMBER_WORDS[text]
         else:
-            clean[feature] = series
+            unit = UNITS.get(column)
+            if unit and text.endswith(unit):
+                text = text[: -len(unit)].strip()
+            if not re.fullmatch(r"-?\d+([.,]\d+)?", text):
+                raise ValueError(f"Unrecognised value in {column!r}: {value!r}")
+            number = float(text.replace(",", "."))
 
-        log_rows.append({"column": feature, **counts, "total": len(raw)})
+    if number in SENTINELS:
+        return np.nan, "sentinel"
+    low, high = RANGES[column]
+    if not low <= number <= high:
+        return np.nan, "impossible"
+    return number, kind
 
-    outcome_values: list[int | None] = []
-    outcome_counts = {kind: 0 for kind in LOG_KINDS}
-    for value in raw["Outcome"].tolist():
-        cleaned_value, kind = _classify_outcome(value)
-        outcome_values.append(cleaned_value)
-        outcome_counts[kind] += 1
-    clean["Outcome"] = pd.Series(outcome_values, index=raw.index, dtype="Int64")
-    log_rows.append({"column": "Outcome", **outcome_counts, "total": len(raw)})
 
-    # Stable output order: eight features followed by the target.
-    clean = clean[list(FEATURE_RANGES) + ["Outcome"]]
-    cleaning_log = pd.DataFrame(log_rows, columns=["column", *LOG_KINDS, "total"])
-    return clean, cleaning_log
+def load_raw(path: str, sheet: str | int = 0) -> pd.DataFrame:
+    """Read the sheet exactly as stored. The index is the Excel row number."""
+    # na_filter=False stops pandas silently turning "N/A", "null" etc. into NaN.
+    grid = pd.read_excel(path, sheet_name=sheet, header=None,
+                         dtype=object, na_filter=False)
+    filled = grid.ne("").any(axis=1)
+    header_at = filled.idxmax()
+
+    found = [str(h).strip().lower() for h in grid.loc[header_at]]
+    if found != HEADERS:
+        raise ValueError(f"Unexpected headers: {found}")
+
+    raw = grid.loc[header_at + 1:]
+    raw = raw[filled.loc[raw.index]].copy()
+    raw.columns = COLUMNS
+    raw.index = (raw.index + 1).rename("excel_row")
+    return raw
+
+
+def clean(path: str, sheet: str | int = 0) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Return (clean dataframe, log of cell kinds per column).
+
+    The log covers every raw row, before duplicates are removed, so each of its
+    columns sums to the raw row count. log.attrs records the rows dropped.
+    """
+    raw = load_raw(path, sheet)
+    values, counts = {}, {}
+    for column in COLUMNS:
+        results = [classify_cell(v, column) for v in raw[column]]
+        values[column] = [number for number, _ in results]
+        counts[column] = pd.Series([kind for _, kind in results]).value_counts()
+
+    df = pd.DataFrame(values, index=raw.index)
+    log = (pd.DataFrame(counts).reindex(index=KINDS, columns=COLUMNS)
+           .fillna(0).astype(int))
+
+    duplicate = df.duplicated()
+    no_label = df["outcome"].isna() & ~duplicate
+    log.attrs = {
+        "raw_rows": len(df),
+        "duplicate_rows": df.index[duplicate].tolist(),
+        "unlabelled_rows": df.index[no_label].tolist(),
+    }
+    df = df[~duplicate & ~no_label].astype({"outcome": int})
+    return df, log
 
 
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Clean and audit the diabetes Excel dataset.")
-    parser.add_argument("workbook", help="Path to the .xlsx workbook")
-    parser.add_argument("--output", default="diabetes_cleaned.csv", help="Clean CSV output path")
-    parser.add_argument("--log", default="cleaning_log.csv", help="Cell-classification log CSV path")
-    args = parser.parse_args()
-
-    cleaned_df, log_df = clean_diabetes_data(args.workbook)
-    cleaned_df.to_csv(args.output, index=False)
-    log_df.to_csv(args.log, index=False)
-    print("\nCleaning log:")
-    print(log_df.to_string(index=False))
-    print(f"\nSaved cleaned data to: {args.output}")
-    print(f"Saved cleaning log to: {args.log}")
+    if len(sys.argv) != 2:
+        sys.exit("usage: python cleaning.py <spreadsheet.xlsx>")
+    frame, report = clean(sys.argv[1])
+    print(report.to_string())
+    print()
+    for key, value in report.attrs.items():
+        print(f"{key}: {value}")
+    print(f"\nclean shape: {frame.shape}")
+    print("missing per column:")
+    print(frame.isna().sum().to_string())
+    print("\n", frame.describe().loc[["min", "max"]].T)
